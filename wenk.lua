@@ -6,6 +6,18 @@
 local ffi = require("ffi")
 local bit = require("bit")
 
+-- Find modules next to this script, even when it is run through a symlink.
+do
+  ffi.cdef[[char *realpath(const char *path, char *resolved_path);]]
+  local src = debug.getinfo(1, "S").source:match("^@(.*)$")
+  if src then
+    local buf = ffi.new("char[4096]")
+    if ffi.C.realpath(src, buf) ~= nil then src = ffi.string(buf) end
+    package.path = (src:match("^(.*)/[^/]*$") or ".").."/?.lua;"..package.path
+  end
+end
+local uinput_keys = require("uinput_keys")
+
 -- ================== FFI DECLS ==================
 ffi.cdef[[
 typedef long ssize_t;
@@ -544,6 +556,15 @@ local function out_of_deadzone(gs)
 end
 
 -- ================== COMMAND QUEUE ==================
+local UINPUT_ERR
+
+local function warn_no_uinput()
+  if not UINPUT_ERR then return end
+  io.stderr:write("wenk: no virtual keyboard ("..UINPUT_ERR..
+    "); running xdotool instead, which only reaches X11 windows\n")
+  UINPUT_ERR = nil -- warn once
+end
+
 local function enqueue(gs, dev_conf, evsec)
   local g = gs.type
   if not g then return end
@@ -579,6 +600,11 @@ local function enqueue(gs, dev_conf, evsec)
       if trimmed ~= '' then
         local argv = split_args(trimmed)
         if #argv > 0 and argv[1] ~= '' then
+          if uinput_keys.ready() then
+            argv.keys = uinput_keys.parse(argv)
+          elseif argv[1] == 'xdotool' then
+            warn_no_uinput()
+          end
           gs.gesture_queue[#gs.gesture_queue+1] = argv
         end
       end
@@ -601,7 +627,10 @@ local function exec_queue(gs, async)
 
   if #gs.gesture_queue == 0 then return end
   for _,argv in ipairs(gs.gesture_queue) do
-    if not STOP then
+    if not STOP and argv.keys then
+      local ok, err = uinput_keys.emit(argv.keys)
+      if not ok then io.stderr:write("wenk: "..tostring(err).."\n") end
+    elseif not STOP then
       local pid = ffi.C.fork()
       if pid == 0 then
         -- child: build argv vector with stable buffers
@@ -1308,6 +1337,13 @@ local function main(argv)
   if BENCHMARK then
     run_benchmark()
     return
+  end
+  if os.getenv("WENK_UINPUT") == "0" then
+    dprint("gesture", "Virtual keyboard disabled by WENK_UINPUT=0")
+  else
+    local ok, err = uinput_keys.init()
+    if not ok then UINPUT_ERR = err end
+    dprint("gesture", ok and "Virtual keyboard created" or ("No virtual keyboard: "..tostring(err)))
   end
   -- Coroutine-driven device processors polled in one loop, with hotplug
   -- support: dead devices are dropped and discovery reruns periodically.
