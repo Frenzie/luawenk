@@ -1366,8 +1366,15 @@ local function discover()
     if handlers and handlers:find("event") and not is_clone and (block:find("Touch") or block:lower():find("touch")) then
       local event = handlers:match("(event%d+)")
       if event then
-        -- crude heuristic: treat touchpad vs touchscreen by name
-        local kind = (name:lower():find("touchscreen") or name:lower():find("ts")) and "touchscreen" or "touchpad"
+        -- INPUT_PROP_DIRECT (bit 1) marks a touchscreen, INPUT_PROP_POINTER
+        -- (bit 0) a touchpad; go by name when the device sets neither
+        local props = tonumber(block:match("B: PROP=(%x+)") or "0", 16) or 0
+        local kind
+        if bit.band(props, 3) ~= 0 then
+          kind = bit.band(props, 2) ~= 0 and "touchscreen" or "touchpad"
+        else
+          kind = (name:lower():find("touchscreen") or name:lower():find("ts")) and "touchscreen" or "touchpad"
+        end
         table.insert(devices, { path="/dev/input/"..event, kind=kind })
       end
     end
