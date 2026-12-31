@@ -1571,12 +1571,12 @@ local function main(argv)
 
   while RUNNING do
     local pret
+    local timeout = RESCAN_MS
     if processor_count == 0 then
       -- nothing to poll; idle until next rescan window
       ffi.C.usleep(RESCAN_MS * 1000)
       pret = 0
     else
-      local timeout = RESCAN_MS
       for i=1,processor_count do
         local deadline = processors[i].deadline()
         if deadline then
@@ -1599,7 +1599,8 @@ local function main(argv)
         break
       end
     elseif pret == 0 then
-      need_rescan = true
+      -- not when woken early for a device's deadline
+      need_rescan = timeout == RESCAN_MS
     else
       local i = 1
       while i <= processor_count do
