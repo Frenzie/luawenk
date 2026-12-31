@@ -583,6 +583,27 @@ local function warn_no_uinput()
   UINPUT_ERR = nil -- warn once
 end
 
+-- command string -> argv, filled by compile_commands() when a device is set up
+local COMMANDS = {}
+
+local function compile_commands(node)
+  if type(node) == "table" then
+    for k, v in pairs(node) do
+      if k ~= "rep" then compile_commands(v) end
+    end
+  elseif type(node) == "string" and COMMANDS[node] == nil then
+    local argv = split_args(node:match('^%s*(.-)%s*$'))
+    if #argv == 0 or argv[1] == '' then
+      argv = false
+    elseif uinput_keys.ready() then
+      argv.keys = uinput_keys.parse(argv)
+    elseif argv[1] == 'xdotool' then
+      warn_no_uinput()
+    end
+    COMMANDS[node] = argv
+  end
+end
+
 local function enqueue(gs, dev_conf, evsec)
   local g = gs.type
   if not g then return end
@@ -614,20 +635,8 @@ local function enqueue(gs, dev_conf, evsec)
     return
   end
   for _,cmd in ipairs(target) do
-    if type(cmd) == 'string' then
-      local trimmed = cmd:match('^%s*(.-)%s*$')
-      if trimmed ~= '' then
-        local argv = split_args(trimmed)
-        if #argv > 0 and argv[1] ~= '' then
-          if uinput_keys.ready() then
-            argv.keys = uinput_keys.parse(argv)
-          elseif argv[1] == 'xdotool' then
-            warn_no_uinput()
-          end
-          gs.gesture_queue[#gs.gesture_queue+1] = argv
-        end
-      end
-    end
+    local argv = COMMANDS[cmd]
+    if argv then gs.gesture_queue[#gs.gesture_queue+1] = argv end
   end
   if evsec then gs.debounce = evsec end
 end
@@ -788,6 +797,7 @@ end
 -- ================== DEVICE LOOP ==================
 local function create_device(devpath, calibration, device_key)
   local dev_conf, pinch_deadzone_enabled = load_config_for_device(device_key)
+  compile_commands(dev_conf)
   local fd = ffi.C.open(devpath, bit.bor(O_RDONLY, O_NONBLOCK))
   if fd < 0 then
     io.stderr:write("Failed to open "..devpath.."\n")
