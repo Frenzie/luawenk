@@ -8,10 +8,64 @@ and touchscreens, and runs the commands configured in `$GESTURES_CONFIG` or
 
 ```bash
 ./wenk.lua                  # run
-./wenk.lua debug gesture    # run with gesture logging
+./wenk.lua debug            # everything
+./wenk.lua debug gesture    # angle, slot, gesture or raw
+./wenk.lua debug stop       # don't run any commands, just show the action
 ```
 
-wenk needs read access to `/dev/input/event*` and, for the features below, write access to `/dev/uinput`.
+To read `/dev/input/event*` you need to be in the `input` group:
+
+
+```
+sudo usermod -aG input $USER
+```
+
+And log in again. The built-in keyboard and grab also need to be able to write to `/dev/uinput`. On my system that works because I have Steam installed, which adds the following rule:
+
+```
+$ cat /usr/lib/udev/rules.d/60-steam-input.rules | rg uinput
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+```
+
+## Configuration
+
+The config file is a faux Python object, similar to JSON. You can use single quotes and `#` comments. A short example:
+
+```
+{
+  'touchpad': {
+    'swipe': {
+      '3': {
+        't': ['xdotool key super+w'],
+        'l': {
+          'start': ['xdotool keydown alt', 'xdotool key Tab'],
+          'update': {'l': ['xdotool key Left'], 'r': ['xdotool key Right']},
+          'end': ['xdotool keyup alt'],
+          'rep': 150
+        }
+      }
+    },
+    'pinch': {
+      '2': {
+        'i': {'start': ['xdotool key ctrl+minus']},
+        'o': {'start': ['xdotool key ctrl+plus']}
+      }
+    }
+  },
+  'touchscreen': { ... }
+}
+```
+
+From the outside in:
+
+- `touchpad` or `touchscreen`. Each has its own set of gestures.
+- `swipe` or `pinch`.
+- The number of fingers. Swipes need at least three, pinches at least two, and five is the most.
+- The direction. For a swipe that's `l`, `r`, `u`, `d` or one of the diagonals `lu`, `ld`, `ru`, `rd`. For a pinch it's `i` (in) or `o` (out). A tap is `t` under `swipe`, and is simply a list of commands.
+- What to run and when: `start` when the gesture is recognised, `end` when you lift your fingers, and `update` every time you move a bit further while they're still down. `update` is split by the direction you're moving in at that moment, so you can go back and forth within one gesture.
+- `rep` sets how far you have to move for the next `update`. It has to be a number, not a string. Smaller means more often.
+
+There's also `pinch_deadzone_enabled`, which makes a pinch only count once every finger has moved. It's off unless you turn it on, either at the top level or for one kind of device.
 
 ## Built-in keyboard
 
