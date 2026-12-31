@@ -237,6 +237,21 @@ function Clone:sync()
   self:release_held()
 end
 
+--- Re-reads from the device what feed() tracks, after events were lost.
+function Clone:refresh()
+  for _, vals in ipairs(self.mt) do
+    if ffi.C.ioctl(self.fd, self.mtslots_req, vals) >= 0 then
+      for s = 0, self.nslots - 1 do
+        self.last[s * MT_COUNT + vals[0] - ABS_MT_FIRST] = vals[s + 1]
+      end
+    end
+  end
+  if ffi.C.ioctl(self.fd, EVIOCGABS(ABS_MT_SLOT), self.absinfo) >= 0 then
+    self.slot = self.absinfo[0].value
+  end
+  self.frame_slot = self.slot
+end
+
 --- Releases the grab and destroys the clone. Does not close the device fd.
 function Clone:close()
   if self.ufd >= 0 then
@@ -331,39 +346,30 @@ function M.create(fd)
   end
 
   ffi.C.ioctl(fd, EVIOCGABS(ABS_MT_SLOT), absinfo)
-  local nslots, slot = absinfo[0].maximum + 1, absinfo[0].value
+  local nslots = absinfo[0].maximum + 1
 
-  -- mt: EVIOCGMTSLOTS buffers, [0] = code, [1..nslots] = value per slot
-  -- last: what the device last reported per slot
+  -- EVIOCGMTSLOTS buffers: [0] = code, [1..nslots] = value per slot
   local mt = {}
-  local mtslots_req = EVIOCGMTSLOTS((nslots + 1) * 4)
-  local last = ffi.new("int32_t[?]", nslots * MT_COUNT)
   for i, code in ipairs(mt_codes) do
-    local vals = ffi.new("int32_t[?]", nslots + 1)
-    vals[0] = code
-    mt[i] = vals
-    if ffi.C.ioctl(fd, mtslots_req, vals) >= 0 then
-      for s = 0, nslots - 1 do
-        last[s * MT_COUNT + code - ABS_MT_FIRST] = vals[s + 1]
-      end
-    end
+    mt[i] = ffi.new("int32_t[?]", nslots + 1)
+    mt[i][0] = code
   end
   local stale = ffi.new("bool[?]", nslots)
   ffi.fill(stale, nslots, 1)
 
-  return setmetatable({
+  local self = setmetatable({
     fd = fd,
     ufd = ufd,
     nslots = nslots,
     keys = keys,
     abs = abs,
     mt = mt,
-    mtslots_req = mtslots_req,
-    last = last,
-    stale = stale,     -- slots whose values on the clone may be out of date
-    repoint = true,    -- the clone's slot pointer may be out of date
-    slot = slot,       -- the device's slot pointer after the last event fed
-    frame_slot = slot, -- and at the start of the current frame
+    mtslots_req = EVIOCGMTSLOTS((nslots + 1) * 4),
+    last = ffi.new("int32_t[?]", nslots * MT_COUNT), -- last reported value per slot and code
+    stale = stale,   -- slots whose values on the clone may be out of date
+    repoint = true,  -- the clone's slot pointer may be out of date
+    slot = 0,        -- the device's slot pointer after the last event fed
+    frame_slot = 0,  -- and at the start of the current frame
     bits = bits,
     absinfo = absinfo,
     frame = ffi.new("wenk_clone_event_t[?]", FRAME_CAP), -- current frame
@@ -371,6 +377,8 @@ function M.create(fd)
     out = ffi.new("wenk_clone_event_t[?]", OUT_CAP),     -- queued for the clone
     n = 0,
   }, Clone)
+  self:refresh()
+  return self
 end
 
 return M

@@ -53,6 +53,12 @@ int execvp(const char *file, char *const argv[]);
 pid_t waitpid(pid_t pid, int *status, int options);
 
 char *strerror(int errnum);
+
+typedef struct { uint8_t bits[128]; } wenk_sigset_t;
+int sigemptyset(wenk_sigset_t *set);
+int sigaddset(wenk_sigset_t *set, int signum);
+int sigprocmask(int how, const wenk_sigset_t *set, wenk_sigset_t *oldset);
+int signalfd(int fd, const wenk_sigset_t *mask, int flags);
 ]];
 
 -- Packed per-finger state (cdata arena): avoids per-event hash lookups and
@@ -140,6 +146,11 @@ local OPEN_RETRY_S = 5 -- cooldown before re-attempting a failed device open
 local GRAB_RESET_S = 0.2
 -- grab: how long the start of a touchscreen touch is held back
 local GRAB_HOLD_S = 0.05
+-- how long a stop signal waits for fingers to leave grabbed devices
+local STOP_WAIT_S = 2
+-- EVIOCGMTSLOTS for MAX_SLOTS slots, and EVIOCGABS(ABS_MT_SLOT)
+local EVIOCGMTSLOTS = 0x8000450a + (MAX_SLOTS + 1) * 4 * 0x10000
+local EVIOCGABS_MT_SLOT = 0x8018456f
 
 local DEADZONE_SQUARED = 1000
 
@@ -648,6 +659,8 @@ local function reap_children_nonblocking()
   end
 end
 
+local SIGMASK_OLD -- signal mask from before main() blocked the stop signals
+
 local function exec_queue(gs, async)
   if async then
     reap_children_nonblocking()
@@ -661,6 +674,7 @@ local function exec_queue(gs, async)
     elseif not STOP then
       local pid = ffi.C.fork()
       if pid == 0 then
+        if SIGMASK_OLD then ffi.C.sigprocmask(2, SIGMASK_OLD, nil) end -- SIG_SETMASK
         -- child: build argv vector with stable buffers
         local argc = #argv
         local cargv = ffi.new("char *[?]", argc + 1)
@@ -1057,7 +1071,14 @@ local function create_device(devpath, calibration, device_key)
   local buf_bytes = ev_size * EVBUF_N
   local buf_base = ffi.cast("char*", evbuf)
 
+  local dropped = false -- events were lost; ignore the rest of the frame
+  local resync
   local function handle_event(e)
+    if dropped then
+      if e.type ~= EV_SYN or e.code ~= SYN_REPORT then return end
+      dropped = false
+      resync(e)
+    end
     local evsec = ev_time_seconds(e)
 
     if e.type == EV_SYN then
@@ -1092,6 +1113,8 @@ local function create_device(devpath, calibration, device_key)
           end
         end
         flush_if_debounced(evsec)
+      elseif e.code == SYN_DROPPED then
+        dropped = true
       else
         -- Other SYN codes: still consider flushing debounced queue
         flush_if_debounced(evsec)
@@ -1221,6 +1244,48 @@ local function create_device(devpath, calibration, device_key)
     end
   end
 
+  -- Brings the fingers in line with the kernel's state, by way of made-up
+  -- events timed like `e`.
+  local mt_ids = ffi.new("int32_t[?]", MAX_SLOTS + 1)
+  local mt_x = ffi.new("int32_t[?]", MAX_SLOTS + 1)
+  local mt_y = ffi.new("int32_t[?]", MAX_SLOTS + 1)
+  local slot_info = ffi.new("int32_t[6]")
+  local synth = ffi.new("struct input_event")
+  local function query_slots(vals, code)
+    ffi.fill(vals, ffi.sizeof(vals), 0xff) -- -1: slots the device lacks
+    vals[0] = code
+    return ffi.C.ioctl(fd, EVIOCGMTSLOTS, vals) >= 0
+  end
+  local function synth_event(slot, code, value)
+    current_slot = slot
+    synth.code, synth.value = code, value % 2^32
+    handle_event(synth)
+  end
+  resync = function(e)
+    if not (query_slots(mt_ids, ABS_MT_TRACKING_ID) and query_slots(mt_x, ABS_MT_POSITION_X)
+            and query_slots(mt_y, ABS_MT_POSITION_Y)) then
+      return
+    end
+    has_mt_slot = true
+    synth.time, synth.type = e.time, EV_ABS
+    for slot = 0, MAX_SLOTS - 1 do
+      local s = pts[slot]
+      s.x_updated, s.y_updated = false, false
+      local id = mt_ids[slot + 1]
+      if id ~= -1 then
+        if not s.active then synth_event(slot, ABS_MT_TRACKING_ID, id) end
+        synth_event(slot, ABS_MT_POSITION_X, mt_x[slot + 1])
+        synth_event(slot, ABS_MT_POSITION_Y, mt_y[slot + 1])
+      elseif s.active then
+        synth_event(slot, ABS_MT_TRACKING_ID, -1)
+      end
+    end
+    if ffi.C.ioctl(fd, EVIOCGABS_MT_SLOT, slot_info) >= 0
+       and slot_info[0] >= 0 and slot_info[0] < MAX_SLOTS then
+      current_slot = slot_info[0]
+    end
+  end
+
   -- grab: frames go to the clone until gs.block is set, then are dropped
   -- until all fingers are up. A touchpad's clone is made to look untouched a
   -- little later. A touchscreen (holdback) withholds the start of each touch
@@ -1249,6 +1314,7 @@ local function create_device(devpath, calibration, device_key)
       deadline = uinput_clone.now() + GRAB_HOLD_S
     end
 
+    if discard then clone:refresh() end
     if blocked or discard then
       clone:frame_done("drop")
       desynced = true
@@ -1296,6 +1362,8 @@ local function create_device(devpath, calibration, device_key)
     kind = device_key,
     calibration = calibration,
     is_dead = function() return dead end,
+    -- grabbed and touched: letting go now would show the compositor half a touch
+    busy = function() return clone ~= nil and n_status > 0 end,
     read_available = function()
       local fill = 0 -- valid bytes at buffer front (a carried partial event)
       while true do
@@ -1493,7 +1561,24 @@ local function main(argv)
   -- support: dead devices are dropped and discovery reruns periodically.
   local processors = {}
   local processor_count = 0
-  local pollfds = ffi.new("struct pollfd[?]", MAX_DEVICES)
+  local pollfds = ffi.new("struct pollfd[?]", MAX_DEVICES + 1)
+
+  -- SIGHUP, SIGINT and SIGTERM are read from sigfd, so that stopping can wait
+  -- for grabbed devices to be let go of.
+  local sigs, old_sigs = ffi.new("wenk_sigset_t[1]"), ffi.new("wenk_sigset_t[1]")
+  ffi.C.sigemptyset(sigs)
+  for _, sig in ipairs({ 1, 2, 15 }) do ffi.C.sigaddset(sigs, sig) end
+  local sigfd = -1
+  if ffi.C.sigprocmask(0, sigs, old_sigs) == 0 then -- SIG_BLOCK
+    sigfd = ffi.C.signalfd(-1, sigs, 0x80800) -- SFD_CLOEXEC | SFD_NONBLOCK
+    if sigfd < 0 then
+      ffi.C.sigprocmask(2, old_sigs, nil)
+    else
+      SIGMASK_OLD = old_sigs
+    end
+  end
+  local siginfo = ffi.new("uint8_t[128]")
+  local stop_by -- set by a stop signal: when to stop waiting
 
   local function safe_call(fn, ...)
     local ok, err = pcall(fn, ...)
@@ -1570,21 +1655,28 @@ local function main(argv)
   end
 
   while RUNNING do
-    local pret
     local timeout = RESCAN_MS
-    if processor_count == 0 then
-      -- nothing to poll; idle until next rescan window
-      ffi.C.usleep(RESCAN_MS * 1000)
-      pret = 0
-    else
-      for i=1,processor_count do
-        local deadline = processors[i].deadline()
-        if deadline then
-          local ms = math.ceil((deadline - uinput_clone.now()) * 1000)
-          timeout = math.max(0, math.min(timeout, ms))
-        end
+    local now = uinput_clone.now()
+    for i=1,processor_count do
+      local deadline = processors[i].deadline()
+      if deadline then
+        timeout = math.max(0, math.min(timeout, math.ceil((deadline - now) * 1000)))
       end
-      pret = ffi.C.poll(pollfds, processor_count, timeout)
+    end
+    if stop_by then
+      local busy = false
+      for i=1,processor_count do busy = busy or processors[i].busy() end
+      if not busy or now >= stop_by then break end
+      timeout = math.min(timeout, math.ceil((stop_by - now) * 1000))
+    end
+    pollfds[processor_count].fd = sigfd
+    pollfds[processor_count].events = POLLIN
+    pollfds[processor_count].revents = 0
+    local pret = ffi.C.poll(pollfds, processor_count + 1, timeout)
+    if pret > 0 and pollfds[processor_count].revents ~= 0 then
+      ffi.C.read(sigfd, siginfo, 128)
+      if stop_by then break end -- asked twice
+      stop_by = uinput_clone.now() + STOP_WAIT_S
     end
     for i=1,processor_count do
       processors[i].tick(uinput_clone.now())
@@ -1617,7 +1709,7 @@ local function main(argv)
         end
       end
     end
-    if need_rescan and RUNNING then
+    if need_rescan and RUNNING and not stop_by then
       rescan()
     end
   end
