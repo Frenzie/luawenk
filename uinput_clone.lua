@@ -1,5 +1,5 @@
--- Grabs an evdev touchpad and mirrors it to a /dev/uinput clone, so the caller
--- decides which input frames the compositor gets to see.
+-- Grabs an evdev touch device and mirrors it to a /dev/uinput clone, so the
+-- caller decides which input frames the compositor gets to see.
 
 local ffi = require("ffi")
 local bit = require("bit")
@@ -83,12 +83,11 @@ local TYPES = {
 
 local M = {}
 
--- Set as the clone's "phys" so device discovery can tell clones apart.
+-- the clone's "phys", for telling clones apart in device discovery
 M.PHYS = "wenk-clone"
 
 local ts = ffi.new("wenk_clone_timespec_t[1]")
 
---- Monotonic time in seconds.
 function M.now()
   ffi.C.clock_gettime(CLOCK_MONOTONIC, ts)
   return tonumber(ts[0].tv_sec) + tonumber(ts[0].tv_nsec) * 1e-9
@@ -108,9 +107,17 @@ local Clone = {}
 Clone.__index = Clone
 
 local EVENT_SIZE = ffi.sizeof("wenk_clone_event_t")
-local OUT_CAP = 1024
+local FRAME_CAP = 1024
+local OUT_CAP = 8192
+local MT_COUNT = ABS_MT_LAST - ABS_MT_FIRST + 1
 
-function Clone:flush()
+local function set(buf, i, type, code, value)
+  local e = buf[i]
+  e.type, e.code, e.value = type, code, value
+end
+
+--- Writes out everything queued for the clone, held frames included.
+function Clone:release_held()
   if self.n > 0 then
     ffi.C.write(self.ufd, self.out, self.n * EVENT_SIZE)
     self.n = 0
@@ -118,46 +125,93 @@ function Clone:flush()
 end
 
 function Clone:put(type, code, value)
-  if self.n == OUT_CAP then self:flush() end
-  local e = self.out[self.n]
-  e.type, e.code, e.value = type, code, value
+  if self.n == OUT_CAP then self:release_held() end
+  set(self.out, self.n, type, code, value)
   self.n = self.n + 1
 end
 
---- Forwards `count` raw input events as read from the grabbed device.
-function Clone:write(events, count)
-  ffi.C.write(self.ufd, events, count * EVENT_SIZE)
+function Clone:append(type, code, value)
+  if self.frame_n < FRAME_CAP then
+    set(self.frame, self.frame_n, type, code, value)
+    self.frame_n = self.frame_n + 1
+  end
 end
 
---- Makes the clone look untouched: all fingers lifted.
+--- Adds an input event read from the grabbed device to the current frame.
+function Clone:feed(e)
+  local type, code = e.type, e.code
+  local value = bit.tobit(e.value)
+  self:append(type, code, value)
+  if type ~= EV_ABS then return end
+  if code == ABS_MT_SLOT then
+    if value >= 0 and value < self.nslots then self.slot = value end
+  elseif code >= ABS_MT_FIRST and code <= ABS_MT_LAST then
+    local slot = self.slot
+    local base = slot * MT_COUNT - ABS_MT_FIRST
+    if code == ABS_MT_TRACKING_ID and value ~= -1 and self.stale[slot] then
+      -- The device only reports what changed since the slot's last touch,
+      -- which the clone may have missed.
+      self.stale[slot] = false
+      for i = 2, #self.mt do
+        local c = self.mt[i][0]
+        self:append(EV_ABS, c, self.last[base + c])
+      end
+    end
+    self.last[base + code] = value
+  end
+end
+
+function Clone:desync()
+  ffi.fill(self.stale, self.nslots, 1)
+  self.repoint = true
+end
+
+--- Ends the current frame: "forward" sends it to the clone, after any held
+--- frames; "hold" keeps it for release_held(); "drop" discards it.
+function Clone:frame_done(mode)
+  local n, start_slot = self.frame_n, self.frame_slot
+  self.frame_n = 0
+  self.frame_slot = self.slot
+  if mode == "drop" then return self:desync() end
+  if self.repoint then
+    self.repoint = false
+    self:put(EV_ABS, ABS_MT_SLOT, start_slot)
+  end
+  if self.n + n > OUT_CAP then self:release_held() end
+  ffi.copy(self.out + self.n, self.frame, n * EVENT_SIZE)
+  self.n = self.n + n
+  if mode == "forward" then self:release_held() end
+end
+
+function Clone:drop_held()
+  self.n = 0
+  self:desync()
+end
+
+--- Makes the clone look untouched.
 function Clone:neutralize()
-  -- descending, so the clone's slot pointer ends up at 0
-  for slot = self.nslots - 1, 0, -1 do
+  for slot = 0, self.nslots - 1 do
     self:put(EV_ABS, ABS_MT_SLOT, slot)
     self:put(EV_ABS, ABS_MT_TRACKING_ID, -1)
   end
   for _, key in ipairs(TOUCH_KEYS) do self:put(EV_KEY, key, 0) end
   self:put(EV_ABS, ABS_PRESSURE, 0)
   self:put(EV_SYN, SYN_REPORT, 0)
-  self:flush()
+  self:release_held()
+  self.repoint = true
 end
 
---- Copies the grabbed device's current state to the clone. `slot` is the
---- slot the next forwarded event applies to. Untouched slots keep whatever
---- values the clone last saw: `self.stale[slot]` marks those that may differ
---- from the device, and needs another sync once the slot is touched.
-function Clone:sync(slot, after_drop)
+--- Copies the grabbed device's current state to the clone.
+function Clone:sync()
   local fd = self.fd
-  local nslots = self.nslots
   for _, vals in ipairs(self.mt) do
     ffi.C.ioctl(fd, self.mtslots_req, vals)
   end
-  local ids = self.mt[1] -- tracking ids; values start at index 1
-  for s = 0, nslots - 1 do
+  local ids = self.mt[1]
+  for s = 0, self.nslots - 1 do
     self:put(EV_ABS, ABS_MT_SLOT, s)
     if ids[s + 1] == -1 then
       self:put(EV_ABS, ABS_MT_TRACKING_ID, -1)
-      if after_drop then self.stale[s] = true end
     else
       for _, vals in ipairs(self.mt) do
         self:put(EV_ABS, vals[0], vals[s + 1])
@@ -165,29 +219,22 @@ function Clone:sync(slot, after_drop)
       self.stale[s] = false
     end
   end
-  self:put(EV_ABS, ABS_MT_SLOT, slot)
+  self:put(EV_ABS, ABS_MT_SLOT, self.frame_slot)
+  self.repoint = false
 
-  local info = self.absinfo
   for _, code in ipairs(self.abs) do
-    if ffi.C.ioctl(fd, EVIOCGABS(code), info) >= 0 then
-      self:put(EV_ABS, code, info[0].value)
+    if ffi.C.ioctl(fd, EVIOCGABS(code), self.absinfo) >= 0 then
+      self:put(EV_ABS, code, self.absinfo[0].value)
     end
   end
-  local bits = self.bits
-  ffi.fill(bits, BITS_LEN)
-  if ffi.C.ioctl(fd, EVIOCGKEY, bits) >= 0 then
+  ffi.fill(self.bits, BITS_LEN)
+  if ffi.C.ioctl(fd, EVIOCGKEY, self.bits) >= 0 then
     for _, code in ipairs(self.keys) do
-      self:put(EV_KEY, code, test_bit(bits, code) and 1 or 0)
+      self:put(EV_KEY, code, test_bit(self.bits, code) and 1 or 0)
     end
   end
   self:put(EV_SYN, SYN_REPORT, 0)
-  self:flush()
-end
-
---- The slot the device's next event applies to, as of the last event sent.
-function Clone:device_slot()
-  if ffi.C.ioctl(self.fd, EVIOCGABS(ABS_MT_SLOT), self.absinfo) < 0 then return 0 end
-  return self.absinfo[0].value
+  self:release_held()
 end
 
 --- Releases the grab and destroys the clone. Does not close the device fd.
@@ -205,10 +252,10 @@ function M.create(fd)
   local bits = ffi.new("uint8_t[?]", BITS_LEN)
   local absinfo = ffi.new("wenk_clone_absinfo_t[1]")
 
-  if ffi.C.ioctl(fd, EVIOCGABS(ABS_MT_SLOT), absinfo) < 0 then
+  if ffi.C.ioctl(fd, EVIOCGBIT(EV_ABS), bits) < 0
+     or not (test_bit(bits, ABS_MT_SLOT) and test_bit(bits, ABS_MT_TRACKING_ID)) then
     return nil, "device has no multitouch slots", false
   end
-  local nslots = absinfo[0].maximum + 1
 
   -- A grab mid-touch would leave the compositor with a touch that never ends.
   if ffi.C.ioctl(fd, EVIOCGKEY, bits) < 0 then
@@ -228,32 +275,28 @@ function M.create(fd)
     return nil, err, retry or false
   end
 
-  local keys, abs, mt_codes = {}, {}, {}
+  -- mt_codes: tracking id first, as that is the order the kernel reports in
+  local keys, abs, mt_codes = {}, {}, { ABS_MT_TRACKING_ID }
   local abs_setup = ffi.new("wenk_clone_abs_setup_t[1]")
   for evtype, spec in pairs(TYPES) do
     local max, set_nr = spec[1], spec[2]
     ffi.fill(bits, BITS_LEN)
-    local any = false
-    if ffi.C.ioctl(fd, EVIOCGBIT(evtype), bits) >= 0 then
-      for code = 0, max do
-        if test_bit(bits, code) then
-          if not any then
-            any = true
-            if ffi.C.ioctl(ufd, UI_SET_EVBIT, int(evtype)) < 0 then return fail("UI_SET_EVBIT") end
-          end
-          if ffi.C.ioctl(ufd, UI_SET_BIT(set_nr), int(code)) < 0 then return fail("UI_SET_*BIT") end
-          if evtype == EV_KEY then
-            keys[#keys+1] = code
-          elseif evtype == EV_ABS then
-            abs_setup[0].code = code
-            if ffi.C.ioctl(fd, EVIOCGABS(code), absinfo) < 0 then return fail("EVIOCGABS") end
-            abs_setup[0].absinfo = absinfo[0]
-            if ffi.C.ioctl(ufd, UI_ABS_SETUP, abs_setup) < 0 then return fail("UI_ABS_SETUP") end
-            if code >= ABS_MT_FIRST and code <= ABS_MT_LAST then
-              mt_codes[#mt_codes+1] = code
-            elseif code ~= ABS_MT_SLOT then
-              abs[#abs+1] = code
-            end
+    ffi.C.ioctl(fd, EVIOCGBIT(evtype), bits)
+    for code = 0, max do
+      if test_bit(bits, code) then
+        if ffi.C.ioctl(ufd, UI_SET_EVBIT, int(evtype)) < 0 then return fail("UI_SET_EVBIT") end
+        if ffi.C.ioctl(ufd, UI_SET_BIT(set_nr), int(code)) < 0 then return fail("UI_SET_*BIT") end
+        if evtype == EV_KEY then
+          keys[#keys+1] = code
+        elseif evtype == EV_ABS then
+          abs_setup[0].code = code
+          if ffi.C.ioctl(fd, EVIOCGABS(code), absinfo) < 0 then return fail("EVIOCGABS") end
+          abs_setup[0].absinfo = absinfo[0]
+          if ffi.C.ioctl(ufd, UI_ABS_SETUP, abs_setup) < 0 then return fail("UI_ABS_SETUP") end
+          if code < ABS_MT_SLOT or code > ABS_MT_LAST then
+            abs[#abs+1] = code
+          elseif code > ABS_MT_SLOT and code ~= ABS_MT_TRACKING_ID then
+            mt_codes[#mt_codes+1] = code
           end
         end
       end
@@ -269,8 +312,8 @@ function M.create(fd)
     end
   end
 
-  -- Same name and ids as the original, so per-device settings and quirks of
-  -- the compositor carry over.
+  -- Same name and ids as the original, so the compositor's per-device
+  -- settings carry over.
   local setup = ffi.new("wenk_clone_setup_t[1]")
   if ffi.C.ioctl(fd, EVIOCGID, setup) < 0 then return fail("EVIOCGID") end
   if ffi.C.ioctl(fd, EVIOCGNAME, ffi.cast("char *", setup[0].name)) < 0 then return fail("EVIOCGNAME") end
@@ -287,24 +330,26 @@ function M.create(fd)
     return nil, err, false
   end
 
-  -- EVIOCGMTSLOTS buffers: [0] = code, [1..nslots] = value per slot.
-  -- Tracking ids go first, as that is the order the kernel reports in.
-  table.sort(mt_codes, function(a, b)
-    if (a == ABS_MT_TRACKING_ID) ~= (b == ABS_MT_TRACKING_ID) then
-      return a == ABS_MT_TRACKING_ID
-    end
-    return a < b
-  end)
+  ffi.C.ioctl(fd, EVIOCGABS(ABS_MT_SLOT), absinfo)
+  local nslots, slot = absinfo[0].maximum + 1, absinfo[0].value
+
+  -- mt: EVIOCGMTSLOTS buffers, [0] = code, [1..nslots] = value per slot
+  -- last: what the device last reported per slot
   local mt = {}
+  local mtslots_req = EVIOCGMTSLOTS((nslots + 1) * 4)
+  local last = ffi.new("int32_t[?]", nslots * MT_COUNT)
   for i, code in ipairs(mt_codes) do
-    mt[i] = ffi.new("int32_t[?]", nslots + 1)
-    mt[i][0] = code
+    local vals = ffi.new("int32_t[?]", nslots + 1)
+    vals[0] = code
+    mt[i] = vals
+    if ffi.C.ioctl(fd, mtslots_req, vals) >= 0 then
+      for s = 0, nslots - 1 do
+        last[s * MT_COUNT + code - ABS_MT_FIRST] = vals[s + 1]
+      end
+    end
   end
-  if #mt == 0 or mt[1][0] ~= ABS_MT_TRACKING_ID then
-    local self = setmetatable({ fd = fd, ufd = ufd }, Clone)
-    self:close()
-    return nil, "device has no tracking ids", false
-  end
+  local stale = ffi.new("bool[?]", nslots)
+  ffi.fill(stale, nslots, 1)
 
   return setmetatable({
     fd = fd,
@@ -313,11 +358,17 @@ function M.create(fd)
     keys = keys,
     abs = abs,
     mt = mt,
-    mtslots_req = EVIOCGMTSLOTS((nslots + 1) * 4),
-    stale = ffi.new("bool[?]", nslots),
+    mtslots_req = mtslots_req,
+    last = last,
+    stale = stale,     -- slots whose values on the clone may be out of date
+    repoint = true,    -- the clone's slot pointer may be out of date
+    slot = slot,       -- the device's slot pointer after the last event fed
+    frame_slot = slot, -- and at the start of the current frame
     bits = bits,
     absinfo = absinfo,
-    out = ffi.new("wenk_clone_event_t[?]", OUT_CAP),
+    frame = ffi.new("wenk_clone_event_t[?]", FRAME_CAP), -- current frame
+    frame_n = 0,
+    out = ffi.new("wenk_clone_event_t[?]", OUT_CAP),     -- queued for the clone
     n = 0,
   }, Clone)
 end

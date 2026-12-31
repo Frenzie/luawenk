@@ -6,7 +6,7 @@
 local ffi = require("ffi")
 local bit = require("bit")
 
--- Find modules next to this script, even when it is run through a symlink.
+-- find modules next to this script, also when run through a symlink
 do
   ffi.cdef[[char *realpath(const char *path, char *resolved_path);]]
   local src = debug.getinfo(1, "S").source:match("^@(.*)$")
@@ -135,9 +135,11 @@ local MAX_SLOTS = 64
 local RESCAN_MS = 1000
 local MAX_DEVICES = 16
 local OPEN_RETRY_S = 5 -- cooldown before re-attempting a failed device open
--- How long a grabbed touchpad keeps looking touched to the compositor after a
--- gesture took over; longer than its tap timeout, so the lift is not a tap.
+-- grab: delay before a blocked touchpad touch is lifted on the clone; longer
+-- than the compositor's tap timeout
 local GRAB_RESET_S = 0.2
+-- grab: how long the start of a touchscreen touch is held back
+local GRAB_HOLD_S = 0.05
 
 local DEADZONE_SQUARED = 1000
 
@@ -562,6 +564,16 @@ local function out_of_deadzone(gs)
 end
 
 -- ================== COMMAND QUEUE ==================
+local function has_commands(node)
+  if type(node) == "string" then return node:match("%S") ~= nil end
+  if type(node) == "table" then
+    for k, v in pairs(node) do
+      if k ~= "rep" and has_commands(v) then return true end
+    end
+  end
+  return false
+end
+
 local UINPUT_ERR
 
 local function warn_no_uinput()
@@ -586,7 +598,7 @@ local function enqueue(gs, dev_conf, evsec)
   if node then
     node = node[g.direction]
     if type(node) == "table" then
-      gs.block = true -- configured gesture: hide the rest from the compositor
+      if not gs.block and has_commands(node) then gs.block = true end
       if g.direction == "t" then
         target = node
       elseif g.event == "update" then
@@ -783,9 +795,7 @@ local function create_device(devpath, calibration, device_key)
   end
 
   local clone
-  if dev_conf.grab and device_key == "touchscreen" then
-    io.stderr:write("grab is only supported for touchpads, ignoring it for "..devpath.."\n")
-  elseif dev_conf.grab then
+  if dev_conf.grab then
     local err, retry
     clone, err, retry = uinput_clone.create(fd)
     if not clone and retry then
@@ -828,20 +838,13 @@ local function create_device(devpath, calibration, device_key)
   local typeA = { mode=false, current_tid=nil, tid_to_slot={}, slot_to_tid={}, next_slot=0 }
   local warned_overflow = false
 
-  -- Finger counts (3 and up) with anything configured are hidden from the
-  -- compositor as soon as that many fingers are down. Waiting for the gesture
-  -- to be recognised would let the compositor start its own. One and two
-  -- fingers are needed for pointing and scrolling, so those are only hidden
-  -- once a configured gesture is recognised.
+  -- grab: finger counts blocked as soon as that many are down; one and two
+  -- fingers are only blocked once a configured gesture is recognised
   local block_fingers = {}
   for _, kind in ipairs({ "swipe", "pinch" }) do
-    if type(dev_conf[kind]) == "table" then
-      for fingers, conf in pairs(dev_conf[kind]) do
-        local n = tonumber(fingers)
-        if n and n >= 3 and type(conf) == "table" and next(conf) then
-          block_fingers[n] = true
-        end
-      end
+    for fingers, conf in pairs(type(dev_conf[kind]) == "table" and dev_conf[kind] or {}) do
+      local n = tonumber(fingers)
+      if n and n >= 3 and has_commands(conf) then block_fingers[n] = true end
     end
   end
 
@@ -1208,62 +1211,67 @@ local function create_device(devpath, calibration, device_key)
     end
   end
 
-  -- Grabbed devices: every frame is passed on to the clone until gs.block is
-  -- set. From then on frames are dropped until all fingers are up, and the
-  -- clone is made to look untouched.
-  local blocked = false
-  local desynced = true -- clone state differs from the device's
-  local need_sync = false
-  local discard = false -- rest of the current frame is unreliable
-  local reset_at        -- when to make the clone look untouched
-  local frame_slot = clone and clone:device_slot() or 0 -- at frame start
-  local next_slot = frame_slot
-  local FRAME_CAP = 512
-  local frame = clone and ffi.new("struct input_event[?]", FRAME_CAP)
-  local frame_n = 0
+  -- grab: frames go to the clone until gs.block is set, then are dropped
+  -- until all fingers are up. A touchpad's clone is made to look untouched a
+  -- little later. A touchscreen (holdback) withholds the start of each touch
+  -- instead, so a gesture is never shown at all.
+  local holdback = clone ~= nil and device_key == "touchscreen" and next(block_fingers) ~= nil
+  local blocked, holding = false, false
+  local desynced = false -- clone state differs from the device's
+  local discard = false  -- current frame is incomplete
+  local was_idle = true  -- no fingers down after the previous frame
+  local deadline         -- end of the hold, or else when to reset the clone
+  if clone then clone:sync() end
 
   local function end_frame()
     if gs.block and not blocked then
       blocked = true
-      reset_at = uinput_clone.now() + GRAB_RESET_S
+      if holding then
+        holding, deadline = false, nil
+        clone:drop_held()
+      elseif holdback then
+        clone:neutralize()
+      else
+        deadline = uinput_clone.now() + GRAB_RESET_S
+      end
+    elseif holdback and was_idle and n_status > 0 and not blocked and not holding then
+      holding = true
+      deadline = uinput_clone.now() + GRAB_HOLD_S
     end
+
     if blocked or discard then
+      clone:frame_done("drop")
       desynced = true
+    elseif holding then
+      clone:frame_done("hold")
     else
-      if desynced or need_sync then
-        if reset_at then
+      if desynced then
+        if deadline then
           clone:neutralize()
-          reset_at = nil
+          deadline = nil
         end
-        clone:sync(frame_slot, desynced)
+        clone:sync()
         desynced = false
       end
-      clone:write(frame, frame_n)
+      clone:frame_done("forward")
     end
-    frame_n = 0
-    need_sync = false
     discard = false
-    frame_slot = next_slot
-    if n_status == 0 then
+
+    was_idle = n_status == 0
+    if was_idle then
       blocked = false
       gs.block = false
+      -- syncing later would show the next touch before it is held back
+      if holdback and desynced and not holding then
+        clone:sync()
+        desynced = false
+      end
     end
   end
 
   local function forward_event(e)
-    if frame_n == FRAME_CAP then
-      discard = true
-    else
-      frame[frame_n] = e
-      frame_n = frame_n + 1
-    end
-    if e.type == EV_ABS then
-      if e.code == ABS_MT_SLOT then
-        if e.value < clone.nslots then next_slot = e.value end
-      elseif e.code == ABS_MT_TRACKING_ID and e.value ~= 0xFFFFFFFF and clone.stale[next_slot] then
-        need_sync = true
-      end
-    elseif e.type == EV_SYN then
+    clone:feed(e)
+    if e.type == EV_SYN then
       if e.code == SYN_DROPPED then
         discard = true
       elseif e.code == SYN_REPORT then
@@ -1299,15 +1307,9 @@ local function create_device(devpath, calibration, device_key)
           local total = fill + r
           local n = total - (total % ev_size)
           local nev = math.floor(total / ev_size)
-          if clone then
-            for k = 0, nev - 1 do
-              handle_event(evbuf[k])
-              forward_event(evbuf[k])
-            end
-          else
-            for k = 0, nev - 1 do
-              handle_event(evbuf[k])
-            end
+          for k = 0, nev - 1 do
+            handle_event(evbuf[k])
+            if clone then forward_event(evbuf[k]) end
           end
           fill = total - n
           if fill > 0 then
@@ -1316,12 +1318,16 @@ local function create_device(devpath, calibration, device_key)
         end
       end
     end,
-    -- time of the next tick() that has work to do, if any
-    deadline = function() return reset_at end,
+    -- when tick() next has work to do, if at all
+    deadline = function() return deadline end,
     tick = function(now)
-      if reset_at and now >= reset_at then
+      if not deadline or now < deadline then return end
+      deadline = nil
+      if holding then
+        holding = false
+        clone:release_held()
+      else
         clone:neutralize()
-        reset_at = nil
       end
     end,
     close = function()
@@ -1564,7 +1570,7 @@ local function main(argv)
       pret = ffi.C.poll(pollfds, processor_count, timeout)
     end
     for i=1,processor_count do
-      if processors[i].deadline() then processors[i].tick(uinput_clone.now()) end
+      processors[i].tick(uinput_clone.now())
     end
     local need_rescan = false
     if pret < 0 then
